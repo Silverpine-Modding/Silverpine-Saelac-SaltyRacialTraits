@@ -1,4 +1,13 @@
-# Salty Racial Traits 1.3.0
+# Salty Racial Traits 1.3.1
+
+- Aquatic NPCs can plan direct routes through water and keep valid water destinations when the map changes. Other obstacles still block movement.
+- Aquatic uses a single bathwater handler per player and skips redundant sprite refreshes while standing still. Taking off and landing update the waterline immediately.
+- Repeated loads detach the previous Aquatic movement callback. A native soaking tile sharing a water square handles the splash and wetness once.
+- Pheromones reuses its saved participant list during dialogue and checks NPC trait assignments before recording that Allure wore off.
+
+Requires Silverpine 1.7.3, BepInEx 5, and ModdingTools 1.15.0 or later.
+
+## 1.3.0
 
 - **Aquatic** lets characters with the trait move through deep water. On the player, open water uses the game's bathwater visuals and clothing-soaking rules.
 - **Pheromones** gives the player a permanent Irresistible effect, including after a temporary Allure effect expires.

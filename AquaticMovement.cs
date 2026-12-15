@@ -12,81 +12,133 @@ namespace SaltyRacialTraits;
 [HarmonyPatch]
 internal static class AquaticMovement
 {
-    private static bool HasAquatic(GameObject character) =>
-        RacialTraits.HasTrait<Aquatic>(character);
+    private static readonly Predicate<TurfCollider> IsWater =
+        collider => collider.abyss && collider.TryGetComponent<SeasonWater>(out _);
 
-    // The native path search omits the mover from its neighbor collision query.
-    [ThreadStatic] private static bool planningAquaticPath;
+    // ProcessNeighbors and the fallback destination callback don't receive the
+    // requester. Resolve membership at most once per search, only near water.
+    [ThreadStatic] private static Route route;
 
-    [HarmonyPatch(typeof(PathfindingEntity), nameof(PathfindingEntity.SetTargetPosition))]
-    private static class AquaticRoute
+    private struct Route
     {
-        private static void Prefix(PathfindingEntity __instance, out bool __state)
-        {
-            __state = planningAquaticPath;
-            planningAquaticPath = HasAquatic(__instance.gameObject);
-        }
-
-        private static void Finalizer(bool __state) => planningAquaticPath = __state;
+        internal GameObject Actor;
+        private bool? aquatic;
+        internal bool KnownLandWalker => aquatic == false;
+        internal bool Aquatic => aquatic ??= RacialTraits.HasTrait<Aquatic>(Actor);
     }
 
-    [HarmonyPatch(typeof(TurfCollider), nameof(TurfCollider.TryGetImpassableColliders))]
-    private static class RouteBlockers
+    [HarmonyPatch]
+    private static class Destination
     {
-        private static void Postfix(List<TurfCollider> impassableTurfColliders, ref bool __result)
+        private static IEnumerable<MethodBase> TargetMethods()
         {
-            if (!__result || !planningAquaticPath) return;
-            impassableTurfColliders.RemoveAll(IsWater);
-            __result = impassableTurfColliders.Count != 0;
+            yield return AccessTools.Method(typeof(PathfindingEntity), nameof(PathfindingEntity.SetTargetPosition));
+            yield return AccessTools.Method(typeof(PathfindingEntity), "OnWorldTileChanged");
         }
+
+        private static void Prefix(PathfindingEntity __instance, out Route __state)
+        {
+            __state = route;
+            route = new Route { Actor = __instance.gameObject };
+        }
+
+        private static void Finalizer(Route __state) => route = __state;
     }
 
-    // Deep river, lake and swamp tiles carry SeasonWater on the collider's own object.
-    // Other objects can share that grid position, including walls and creatures.
-    internal static bool IsWater(TurfCollider collider) => collider.TryGetComponent<SeasonWater>(out _);
+    [HarmonyPatch(typeof(Pathfinding), nameof(Pathfinding.FindPath))]
+    private static class Search
+    {
+        private static void Prefix(GameObject requester, out Route __state)
+        {
+            __state = route;
+            if (requester != route.Actor)
+                route = new Route { Actor = requester };
+        }
+
+        private static void Finalizer(Route __state) => route = __state;
+    }
 
     private static bool StillBlocked(bool blocked, List<TurfCollider> blockers, EntityMover mover)
     {
-        if (!blocked || !HasAquatic(mover.gameObject))
+        if (!blocked || (mover is null && route.KnownLandWalker) || !blockers.Exists(IsWater))
             return blocked;
 
-        // The game's collision query returns a fresh list for this move.
-        blockers.RemoveAll(IsWater);
+        // Recheck the live mover when the queued animation starts. Only the
+        // pathfinder can reuse a membership result across multiple queries.
+        bool aquatic = mover is null ? route.Aquatic : RacialTraits.HasTrait<Aquatic>(mover.gameObject);
+        if (!aquatic) return true;
+        if (blockers.Count == 1) blockers.Clear();
+        else blockers.RemoveAll(IsWater);
         return blockers.Count != 0;
+    }
+
+    private static bool StillOccupied(Vector2Int position, bool blocked)
+    {
+        if (!blocked || !route.Aquatic ||
+            !TurfCollider.TryGetImpassableColliders(position, out var blockers) || !blockers.Exists(IsWater))
+            return blocked;
+
+        // The NPC may already be standing on the water during a map change.
+        foreach (var blocker in blockers)
+            if (!IsWater(blocker) && blocker.gameObject != route.Actor)
+                return true;
+        return false;
     }
 
     private static IEnumerable<MethodBase> TargetMethods()
     {
         yield return AccessTools.Method(typeof(EntityMover), nameof(EntityMover.TryMove));
         yield return AccessTools.EnumeratorMoveNext(AccessTools.Method(typeof(EntityMover), "DoubleCheckAndAnimate"));
+        yield return AccessTools.Method(typeof(Pathfinding), "ProcessNeighbors");
+        yield return AccessTools.Method(typeof(PathfindingEntity), nameof(PathfindingEntity.SetTargetPosition));
+        yield return AccessTools.Method(typeof(PathfindingEntity), "OnWorldTileChanged");
+        yield return typeof(PathfindingEntity).GetNestedTypes(BindingFlags.NonPublic)
+            .SelectMany(AccessTools.GetDeclaredMethods)
+            .Single(m => m.Name.StartsWith("<SetTargetPosition>", StringComparison.Ordinal) &&
+                m.ReturnType == typeof(void) && m.GetParameters().Length == 1 &&
+                m.GetParameters()[0].ParameterType == typeof(Vector2Int));
     }
 
-    // Leave the query in place so Woodland Passage can wrap it. Our filter then
-    // receives its result on both the initial step and the queued animation check.
+    // Filter only the mover's own queries. Leave the calls in place so Woodland
+    // Passage can wrap them, and unrelated queries in path rules stay vanilla.
     [HarmonyBefore("silverpine.woodlandpassage")]
     private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions, MethodBase original)
     {
         var query = AccessTools.Method(typeof(TurfCollider), nameof(TurfCollider.TryGetImpassableColliders));
+        var occupied = AccessTools.Method(typeof(TurfCollider), nameof(TurfCollider.HasImpassableCollider));
         var filter = AccessTools.Method(typeof(AquaticMovement), nameof(StillBlocked));
-        var code = instructions.ToList();
-        int call = code.FindIndex(i => i.Calls(query));
-        if (call < 1 || code.FindLastIndex(i => i.Calls(query)) != call ||
-            (code[call - 1].opcode != OpCodes.Ldloca_S && code[call - 1].opcode != OpCodes.Ldloca))
-            throw new InvalidOperationException($"Cannot locate the movement blocker list in {original}.");
-
-        var extra = new List<CodeInstruction>
+        var check = AccessTools.Method(typeof(AquaticMovement), nameof(StillOccupied));
+        var type = original.DeclaringType;
+        var queuedMover = type.DeclaringType == typeof(EntityMover)
+            ? AccessTools.GetDeclaredFields(type).Single(f => f.FieldType == typeof(EntityMover)) : null;
+        CodeInstruction previous = null;
+        int matches = 0;
+        foreach (var instruction in instructions)
         {
-            new CodeInstruction(OpCodes.Ldloc, code[call - 1].operand),
-            new CodeInstruction(OpCodes.Ldarg_0)
-        };
-        if (original.DeclaringType != typeof(EntityMover))
-        {
-            var mover = AccessTools.GetDeclaredFields(original.DeclaringType).Single(f => f.FieldType == typeof(EntityMover));
-            extra.Add(new CodeInstruction(OpCodes.Ldfld, mover));
+            if (instruction.Calls(occupied))
+            {
+                yield return new CodeInstruction(OpCodes.Dup).MoveLabelsFrom(instruction);
+                yield return instruction;
+                yield return new CodeInstruction(OpCodes.Call, check);
+                matches++;
+            }
+            else if (instruction.Calls(query))
+            {
+                if (previous?.opcode != OpCodes.Ldloca_S && previous?.opcode != OpCodes.Ldloca)
+                    throw new InvalidOperationException($"Cannot locate the movement blocker list in {original}.");
+                yield return instruction;
+                yield return new CodeInstruction(OpCodes.Ldloc, previous.operand);
+                yield return new CodeInstruction(type == typeof(EntityMover) || queuedMover != null ? OpCodes.Ldarg_0 : OpCodes.Ldnull);
+                if (queuedMover != null)
+                    yield return new CodeInstruction(OpCodes.Ldfld, queuedMover);
+                yield return new CodeInstruction(OpCodes.Call, filter);
+                matches++;
+            }
+            else
+                yield return instruction;
+            previous = instruction;
         }
-        extra.Add(new CodeInstruction(OpCodes.Call, filter));
-        code.InsertRange(call + 1, extra);
-        return code;
+        if (matches == 0) throw new InvalidOperationException($"No collision query found in {original}.");
     }
 
     // Silverpine also runs its lethal abyss check each turn spent in deep water.
@@ -94,6 +146,6 @@ internal static class AquaticMovement
     private static class AquaticFooting
     {
         private static bool Prefix(TurfCollider __instance, GameObject caller) =>
-            !__instance.abyss || !IsWater(__instance) || !HasAquatic(caller);
+            !IsWater(__instance) || !RacialTraits.HasTrait<Aquatic>(caller);
     }
 }

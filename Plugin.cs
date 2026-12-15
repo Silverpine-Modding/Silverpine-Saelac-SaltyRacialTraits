@@ -4,7 +4,7 @@ using Silverpine.ModdingTools;
 
 namespace SaltyRacialTraits;
 
-[BepInPlugin(Id, "Salty Racial Traits", "1.3.0")]
+[BepInPlugin(Id, "Salty Racial Traits", "1.3.1")]
 [BepInDependency("Saelac.Silverpine.ModdingTools", "1.15.0")]
 public sealed class Plugin : BaseUnityPlugin
 {
@@ -32,34 +32,5 @@ public sealed class Plugin : BaseUnityPlugin
             harmony.UnpatchSelf();
             throw;
         }
-    }
-}
-
-public sealed class Aquatic : StatusEffect
-{
-    public override string Name => "Aquatic";
-    public override string Description => "You can wade through deep water. Your clothing gets wet just as it does in bathwater.";
-    public override string SpriteName => "soaked";
-
-    public override void OnApply()
-    {
-        var player = Player.Instance;
-        if (player && player.statusEffectsTarget == target)
-            AquaticWater.RestoreContact(player);
-    }
-
-    public override void OnExpire()
-    {
-        var player = Player.Instance;
-        if (player && player.statusEffectsTarget == target)
-            AquaticWater.RefreshSprite(player);
-    }
-
-    public override void OnPostProcessTurn()
-    {
-        // Flight and seasonal ice can change the waterline during a stationary turn.
-        var player = Player.Instance;
-        if (player && player.statusEffectsTarget == target && !player.entityMover.Moved)
-            AquaticWater.RefreshSprite(player);
     }
 }
